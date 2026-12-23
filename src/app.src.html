@@ -171,7 +171,7 @@ legend{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--
   <div class="acts">
     <button class="pri" id="b-new-rha">+ Nuevo RHA</button>
     <button id="b-new-poi">+ Nuevo punto</button>
-    <button id="b-update" title="Carga el Excel/CSV de la lista de RHA y actualiza rutas existentes, añade las nuevas">↻ Actualizar datos</button><input type="file" id="f-tabla" accept=".csv,.xlsx,.xls" hidden>
+    <button id="b-update" title="Carga el Excel/CSV de la lista de RHA (actualiza rutas, añade nuevas) o el POB semanal (actualiza las locaciones activas)">↻ Actualizar datos</button><input type="file" id="f-tabla" accept=".csv,.xlsx,.xls" hidden>
     <details class="more" id="more"><summary>Más</summary>
       <div class="menu">
         <button id="b-fit">Ver todo en el mapa</button>
@@ -226,7 +226,7 @@ legend{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--
     <details class="ov capas" id="capas"><summary>Capas del mapa</summary><div class="cbody">
       <label><input type="checkbox" id="c-deps" checked>Departamentos</label>
       <label><input type="checkbox" id="c-ciu" checked>Ciudades principales</label>
-      <label><input type="checkbox" id="c-huecos" checked>Tramos sin RHA (pendientes)</label>
+      <label><input type="checkbox" id="c-huecos" checked>Tramos sin RHA cerca de operaciones (POB)</label>
       <label><input type="checkbox" id="c-vias" checked>Vías principales (referencia, en gris)</label>
       <div class="row"><button id="v-all">Todas</button><button id="v-none">Ninguna</button></div>
       <div class="vr" id="vlist"></div>
@@ -400,6 +400,43 @@ function tramosSinRHA(vias, lineasRHA, tolKm = 1, minKm = 10) {
   }
   return out;
 }
+// Solo se muestran los tramos pendientes a ≤ radioKm de una locación activa del POB; sin locaciones cargadas no se muestra ninguno.
+// shortcut: se conserva el tramo entero si alguno de sus puntos queda cerca, sin recortarlo; recortar si se ven tramos muy largos.
+function tramosCercaDeOperacion(tramos, locs, radioKm = 25) {
+  if (!locs.length) return [];
+  return tramos.filter(t => t.pts.some(([lat, lng]) => locs.some(l => kmPlano({ lat, lng }, l) <= radioKm)));
+}
+// Coordenadas en grados-minutos-segundos como llegan en el POB: 4°7"42.04'N 73°36'43.2"W, 73°37,30"W, 3° 50' 33.1" N, 73° 45' 39.3" W.
+// null si no hay exactamente una latitud y una longitud claras y dentro de Colombia.
+function dmsCoord(s) {
+  let lat = null, lng = null;
+  for (const m of String(s ?? "").matchAll(/(\d[\d.\s°'"´’”,]*?)\s*([NSEWO])\b/gi)) {
+    const n = m[1].match(/\d+(?:\.\d+)?/g).map(Number);
+    if (n.length > 3 || n[0] > 180 || (n[1] ?? 0) >= 60 || (n[2] ?? 0) >= 60) return null;
+    const v = n[0] + (n[1] ?? 0) / 60 + (n[2] ?? 0) / 3600, h = m[2].toUpperCase();
+    if (h === "N" || h === "S") { if (lat !== null) return null; lat = h === "S" ? -v : v; }
+    else { if (lng !== null) return null; lng = h === "E" ? v : -v; }
+  }
+  if (lat === null || lng === null) return null;
+  const p = { lat: +lat.toFixed(6), lng: +lng.toFixed(6) };
+  return coordOk(p.lat, p.lng) && enColombia(p) ? p : null;
+}
+// Hoja del POB semanal: filas de región (solo col. A, "Región …"), encabezados, y una fila por persona; la locación va en la primera.
+// Devuelve las locaciones con coordenadas (una por nombre+coordenada) y los nombres sin coordenadas válidas. Los nombres de personas no se leen.
+function filasPOB(rows) {
+  const t = c => String(c ?? "").replace(/\s+/g, " ").trim(), locs = [], sin = new Set(), vistos = new Set();
+  let region = "";
+  for (const r of rows) {
+    const a = t(r[0]), loc = t(r[1]);
+    if (a && !/^\d+$/.test(a) && !loc) { if (/regi[oó]n/i.test(a)) region = a.replace(/^POB\s*-\s*/i, "").replace(/^Regi[oó]n\s*/i, ""); continue; }
+    if (!loc || /^locaci[oó]n$/i.test(loc)) continue;
+    const c = dmsCoord(r[11]) || coordTxt(r[11]);
+    if (!c || !enColombia(c)) { sin.add(loc); continue; }
+    const k = loc.toLowerCase() + "|" + c.lat + "|" + c.lng; if (vistos.has(k)) continue; vistos.add(k);
+    locs.push({ nombre: loc, mun: t(r[3]), region, lat: c.lat, lng: c.lng, clave: "pob|" + k });
+  }
+  return { locs, sin: [...sin].filter(n => !locs.some(l => l.nombre === n)) };
+}
 /*RULES-END*/
 
 /* ---------- estado y persistencia ---------- */
@@ -412,6 +449,7 @@ const TIPOS = {
   interseccion: { n: "Intersección", c: "#7e3fb4", g: "I", s: "square" },
   construccion: { n: "Zona de construcción", c: "#8a6a00", g: "C", s: "square" },
   referencia: { n: "Punto de referencia", c: "#3f5a76", g: "R", s: "circle" },
+  locacion: { n: "Locación activa (POB)", c: "#0f766e", g: "L", s: "circle" },
   otro: { n: "Otro", c: "#566178", g: "?", s: "circle" }
 };
 const ESTADOS_POI = { "": "Sin estado", abierto: "Abierto", seguimiento: "En seguimiento", resuelto: "Resuelto" };
@@ -569,9 +607,10 @@ async function trazarPendientes(auto = false) {
 }
 // Los tramos sin RHA se recalculan solo si cambian las rutas (firma de id + trazado).
 let hMemo = { sig: "", val: [] };
+const locsPOB = () => S.poi.filter(p => p.fuente === "POB");
 const huecosActuales = () => {
-  const sig = S.rha.map(r => r.id + ":" + (r.trazado ? r.trazado.length : 0) + ":" + (r.actualizadoEn || "")).join("|");
-  if (sig !== hMemo.sig) hMemo = { sig, val: tramosSinRHA(BASE.vias, S.rha.map(rutaLinea)) };
+  const L = locsPOB(), sig = S.rha.map(r => r.id + ":" + (r.trazado ? r.trazado.length : 0) + ":" + (r.actualizadoEn || "")).join("|") + "#" + L.map(p => p.id).join(",");
+  if (sig !== hMemo.sig) hMemo = { sig, val: tramosCercaDeOperacion(tramosSinRHA(BASE.vias, S.rha.map(rutaLinea)), L) };
   return hMemo.val;
 };
 const autoTrazar = () => trazarPendientes(true);
@@ -910,6 +949,27 @@ async function importar(file) {
   }
   toast(`Importados ${ok} registros${mal ? `; ${mal} omitidos por datos inválidos` : ""}`);
 }
+// POB semanal: las locaciones del archivo son las activas. Reemplaza las del POB anterior (las que ya no están se eliminan, con confirmación).
+function importarPOB(archivo, { locs, sin }) {
+  const previas = S.poi.filter(p => p.fuente === "POB"), ya = new Set(previas.map(p => p.claveImport)), hay = new Set(locs.map(l => l.clave));
+  const nuevas = locs.filter(l => !ya.has(l.clave)), quitar = previas.filter(p => !hay.has(p.claveImport));
+  mAbrir(`<h2>Actualizar POB desde ${esc(archivo)}</h2>
+    <p style="margin:0"><b>${locs.length}</b> locaciones activas con coordenadas: <b>${nuevas.length}</b> nuevas, ${locs.length - nuevas.length} ya estaban.</p>
+    ${quitar.length ? `<div class="hint"><b>${quitar.length} locaciones del POB anterior ya no aparecen y se eliminarán:</b><br>${quitar.slice(0, 8).map(p => esc(p.nombre)).join("<br>")}${quitar.length > 8 ? `<br>… y ${quitar.length - 8} más` : ""}</div>` : ""}
+    ${sin.length ? `<div class="hint"><b>${sin.length} locaciones sin coordenadas válidas, no se importan</b> (dicen "Zona Urbana" o están vacías):<br>${sin.slice(0, 8).map(esc).join("<br>")}${sin.length > 8 ? `<br>… y ${sin.length - 8} más` : ""}</div>` : ""}
+    <div class="hint">Se guardan como "Locación activa (POB)", sin nombres de personas ni teléfonos. Los tramos sin RHA solo se marcan cerca de estas locaciones.</div>
+    <div class="row" style="justify-content:flex-end"><button id="c-no">Cancelar</button><button id="c-si" class="pri" ${nuevas.length || quitar.length ? "" : "disabled"}>Aplicar</button></div>`);
+  $("c-no").onclick = mCerrar;
+  $("c-si").onclick = async () => {
+    $("c-si").disabled = true; const now = new Date().toISOString();
+    let np = parseInt(nextId("poi").slice(3), 10);
+    try {
+      for (const l of nuevas) await saveDoc("poi", { id: "PI-" + String(np++).padStart(4, "0"), nombre: l.nombre, tipo: "locacion", lat: l.lat, lng: l.lng, descripcion: `POB · ${[l.region, l.mun].filter(Boolean).join(" · ")}`, fechaRegistro: HOY, observaciones: "", estado: "", fuente: "POB", claveImport: l.clave, esPrueba: false, creadoEn: now, actualizadoEn: now });
+      for (const p of quitar) await delDoc("poi", p.id);
+      mCerrar(); fitted = false; render(true); toast(`POB actualizado: ${nuevas.length} nuevas, ${quitar.length} eliminadas`);
+    } catch (e) { console.error(e); toast("No se pudo completar la actualización del POB."); mCerrar(); }
+  };
+}
 // Importa el CSV/Excel real de RHA. Muestra un resumen y no guarda nada hasta que la persona confirme.
 async function importarTabla(file) {
   let rows;
@@ -922,7 +982,8 @@ async function importarTabla(file) {
       .map(r => r.map(v => v instanceof Date ? (d => `${pad(d.getMonth() + 1)}/${pad(d.getDate())}/${d.getFullYear()}`)(new Date(v.getTime() + 43200000)) : String(v)));
   }
   const H = (rows[0] || []).map(h => h.trim());
-  if (!H.includes("NOMBRERUTA") || !H.includes("PUNTOINICIAL")) return toast("El archivo no tiene las columnas NOMBRERUTA y PUNTOINICIAL.");
+  if (!H.includes("NOMBRERUTA")) { const pob = filasPOB(rows); if (pob.locs.length) return importarPOB(file.name, pob); }
+  if (!H.includes("NOMBRERUTA") || !H.includes("PUNTOINICIAL")) return toast("El archivo no es la lista de RHA (NOMBRERUTA, PUNTOINICIAL) ni el POB (Locación, Coordenadas).");
   const porClave = new Map(S.rha.filter(r => r.claveImport).map(r => [r.claveImport, r])), poiYa = new Set(S.poi.map(p => p.claveImport).filter(Boolean));
   const enArchivo = new Set(), nuevas = [], cambios = [], errores = [];
   let iguales = 0, repetidas = 0, vacias = 0;
