@@ -41,13 +41,6 @@ assert.ok(f({PUNTO3COOR:'abc'}).error); assert.ok(f({PUNTOFINALCOORDENADAS:''}).
 assert.strictEqual(f({FECHA:'01/02/2025'}).rha.claveImport,f({FECHA:'03/04/2026'}).rha.claveImport); // renovar el RHA no cambia la clave
 assert.notStrictEqual(f({}).rha.claveImport,f({PUNTOFINALCOORDENADAS:'4.9, -74.0'}).rha.claveImport);
 assert.ok(f({KMUNOCOOR:'4.71, -74.09',KMUNO:'1'}).pois[0].claveImport.startsWith(f({}).rha.claveImport+'|KMUNO|'));
-const via=[{ref:'T',nombre:'x',lineas:[[4,-74,5,-74]]}], cub=(a,b)=>[{lat:a,lng:-74},{lat:b,lng:-74}];
-const t=tramosSinRHA(via,[cub(4,4.4)]);
-assert.strictEqual(t.length,1); assert.ok(t[0].km>60&&t[0].km<68); // de 4,4 a 5,0 ≈ 66 km sin RHA
-assert.strictEqual(tramosSinRHA(via,[cub(4,5)]).length,0); // cubierta entera
-assert.strictEqual(tramosSinRHA(via,[cub(4,4.98)]).length,0); // resto < 10 km: se ignora
-assert.strictEqual(tramosSinRHA(via,[cub(4,4.93)]).length,0); // ~8 km sin RHA: tampoco se muestra
-const par=tramosSinRHA(via,[[{lat:4,lng:-73.9},{lat:5,lng:-73.9}]]); assert.strictEqual(par.length,1); assert.ok(par[0].km>100); // un RHA a 11 km no la cubre
 const Q=String.fromCharCode(34),A=String.fromCharCode(39);
 assert.deepStrictEqual(dmsCoord('11°11'+A+'58'+Q+'N 74°11'+A+'30'+Q+'W'),{lat:11.199444,lng:-74.191667});
 assert.deepStrictEqual(dmsCoord('4°7'+Q+'42.04'+A+'N 73°36'+A+'43.2'+Q+'W'),{lat:4.128344,lng:-73.612}); // comillas cruzadas del POB real
@@ -55,11 +48,15 @@ assert.deepStrictEqual(dmsCoord('3° 50'+A+' 33.1'+Q+' N, 73° 45'+A+' 39.3'+Q+'
 assert.ok(dmsCoord('3°53'+A+A+'01'+Q+'N 73°37,30'+Q+'W').lat>3.88); // separadores raros
 assert.strictEqual(dmsCoord('Zona Urbana'),null); assert.strictEqual(dmsCoord(''),null); assert.strictEqual(dmsCoord('11°11'+A+'58'+Q+'N'),null); // falta longitud
 assert.strictEqual(dmsCoord('61°11'+A+'58'+Q+'N 74°11'+A+'30'+Q+'W'),null); // fuera de Colombia
-const pob=filasPOB([[' Región Caribe'],['Ítem','Locación','PL','Municipio','Nombres','Total','','','','','','Coordenadas'],['1',' Base A','x','Santamarta','Persona Uno','5','','','','','','11°11'+A+'58'+Q+'N 74°11'+A+'30'+Q+'W'],['2','','','','Persona Dos'],['3','Base A','x','Santamarta','Persona Tres','','','','','','','11°11'+A+'58'+Q+'N 74°11'+A+'30'+Q+'W'],['4','Hotel B','','Yopal','','','','','','','','Zona Urbana'],['POB-Región Sur'],['5','Pozo C','','Mocoa','','','','','','','','1°1'+A+'48.69'+Q+'N 76°30'+A+'11.2'+Q+'W']]);
-assert.strictEqual(pob.locs.length,2); assert.deepStrictEqual(pob.sin,['Hotel B']); assert.strictEqual(pob.locs[0].region,'Caribe'); assert.strictEqual(pob.locs[1].region,'Sur'); assert.ok(!JSON.stringify(pob).includes('Persona'));
-const tr=[{pts:[[4,-74],[4.1,-74]]},{pts:[[8,-70],[8.1,-70]]}];
-assert.strictEqual(tramosCercaDeOperacion(tr,[]).length,0); // sin POB no se muestra ninguno
-assert.strictEqual(tramosCercaDeOperacion(tr,[{lat:4.05,lng:-74.1}]).length,1); // cerca (≈11 km) del primero; el otro queda lejos de toda operación
-assert.strictEqual(tramosCercaDeOperacion(tr,[{lat:6,lng:-72}]).length,0);
+const pob=filasPOB([[' Región Caribe'],['Ítem','Locación','PL','Municipio','Nombres','Total','','Cargo','Celular','','','Coordenadas'],['1',' Base A','Base COPS','Santamarta','Persona Uno','5','','Administrativo','3001112233','','','11°11'+A+'58'+Q+'N 74°11'+A+'30'+Q+'W'],['2','','','','Persona Dos','','','Contratista','3004445566'],['3','','ASEO','','Persona Tres','','','Serv.Generales'],['4','Base A','x','Santamarta','Persona Cuatro','','','Conductor','','','','11°11'+A+'58'+Q+'N 74°11'+A+'30'+Q+'W'],['5','Hotel B','','Yopal','Persona Cinco','','','','','','','Zona Urbana'],['POB-Región Sur'],['6','Pozo C','','Mocoa','Persona Seis','','','Ingeniero','','','','1°1'+A+'48.69'+Q+'N 76°30'+A+'11.2'+Q+'W']]);
+assert.strictEqual(pob.locs.length,2); assert.deepStrictEqual(pob.sin,['Hotel B']); assert.strictEqual(pob.locs[0].region,'Caribe'); assert.strictEqual(pob.locs[1].region,'Sur');
+assert.deepStrictEqual(pob.locs[0].personas.map(p=>p.n),['Persona Uno','Persona Dos','Persona Tres','Persona Cuatro']); // filas sin locación van a la anterior; la repetida suma
+assert.deepStrictEqual(pob.locs[0].personas[0],{n:'Persona Uno',c:'Administrativo',e:'Base COPS'}); assert.strictEqual(pob.locs[0].personas[1].e,'Base COPS'); assert.strictEqual(pob.locs[0].personas[2].e,'ASEO'); // la empresa rige hasta que cambia
+assert.ok(!JSON.stringify(pob).includes('3001112233')&&!JSON.stringify(pob).includes('Persona Cinco')); // sin teléfonos ni gente de locaciones sin coordenadas
+const rr=[{id:'R1',pts:[{lat:4,lng:-74},{lat:4.5,lng:-74}]}], ac=accesosPOB([{id:'A',lat:4.2,lng:-74.01},{id:'B',lat:4.2,lng:-73.8},{id:'C',lat:10,lng:-70}],rr);
+assert.ok(ac[0].conectada&&ac[0].rha==='R1'); // ≈1,1 km de la ruta
+assert.ok(!ac[1].conectada&&ac[1].rha==='R1'&&ac[1].km>20&&ac[1].km<24&&Math.abs(ac[1].hasta.lng+74)<1e-9&&ac[1].firma.startsWith('R1@')); // ≈22 km: se une con el punto más cercano de R1
+assert.ok(!ac[2].conectada&&ac[2].rha===null); // a más de 150 km de toda ruta
+assert.strictEqual(accesosPOB([{id:'A',lat:4,lng:-74}],[]).length,1); assert.strictEqual(accesosPOB([{id:'A',lat:4,lng:-74}],[])[0].rha,null); // sin rutas RHA cargadas
 console.log('reglas OK');`);
 T(require);
