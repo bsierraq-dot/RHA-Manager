@@ -45,7 +45,8 @@ const via=[{ref:'T',nombre:'x',lineas:[[4,-74,5,-74]]}], cub=(a,b)=>[{lat:a,lng:
 const t=tramosSinRHA(via,[cub(4,4.4)]);
 assert.strictEqual(t.length,1); assert.ok(t[0].km>60&&t[0].km<68); // de 4,4 a 5,0 ≈ 66 km sin RHA
 assert.strictEqual(tramosSinRHA(via,[cub(4,5)]).length,0); // cubierta entera
-assert.strictEqual(tramosSinRHA(via,[cub(4,4.98)]).length,0); // resto < 5 km: se ignora
+assert.strictEqual(tramosSinRHA(via,[cub(4,4.98)]).length,0); // resto < 10 km: se ignora
+assert.strictEqual(tramosSinRHA(via,[cub(4,4.93)]).length,0); // ~8 km sin RHA: tampoco se muestra
 const par=tramosSinRHA(via,[[{lat:4,lng:-73.9},{lat:5,lng:-73.9}]]); assert.strictEqual(par.length,1); assert.ok(par[0].km>100); // un RHA a 11 km no la cubre
 console.log('reglas OK');`);
 T(require);
