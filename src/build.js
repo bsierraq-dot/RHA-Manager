@@ -41,13 +41,11 @@ assert.ok(f({PUNTO3COOR:'abc'}).error); assert.ok(f({PUNTOFINALCOORDENADAS:''}).
 assert.strictEqual(f({FECHA:'01/02/2025'}).rha.claveImport,f({FECHA:'03/04/2026'}).rha.claveImport); // renovar el RHA no cambia la clave
 assert.notStrictEqual(f({}).rha.claveImport,f({PUNTOFINALCOORDENADAS:'4.9, -74.0'}).rha.claveImport);
 assert.ok(f({KMUNOCOOR:'4.71, -74.09',KMUNO:'1'}).pois[0].claveImport.startsWith(f({}).rha.claveImport+'|KMUNO|'));
-const R=(id,a,b,extra)=>({id,inicio:a,fin:b,intermedios:[],...extra});
-const P=(lat,lng)=>({lat,lng});
-const A=R('A',P(4,-74),P(4.2,-74)), B=R('B',P(4.2,-74),P(4.4,-74)), C=R('C',P(4.6,-74),P(4.8,-74)), D=R('D',P(9,-74),P(9.2,-74));
-let h=huecos([A,B,C,D]);
-assert.strictEqual(h.length,1); assert.ok(h[0].km>20&&h[0].km<24); // B(4.4)->C(4.6) ~22 km; D a >500 km queda fuera
-assert.ok(new Set([h[0].de,h[0].hacia]).has('B')&&new Set([h[0].de,h[0].hacia]).has('C'));
-assert.strictEqual(huecos([A,B]).length,0); // se tocan: una sola isla
-assert.strictEqual(huecos([A,R('X',P(4.6,-74),P(4.8,-74),{prohibida:true})]).length,0); // las prohibidas no cuentan
+const via=[{ref:'T',nombre:'x',lineas:[[4,-74,5,-74]]}], cub=(a,b)=>[{lat:a,lng:-74},{lat:b,lng:-74}];
+const t=tramosSinRHA(via,[cub(4,4.4)]);
+assert.strictEqual(t.length,1); assert.ok(t[0].km>60&&t[0].km<68); // de 4,4 a 5,0 ≈ 66 km sin RHA
+assert.strictEqual(tramosSinRHA(via,[cub(4,5)]).length,0); // cubierta entera
+assert.strictEqual(tramosSinRHA(via,[cub(4,4.98)]).length,0); // resto < 5 km: se ignora
+const par=tramosSinRHA(via,[[{lat:4,lng:-73.9},{lat:5,lng:-73.9}]]); assert.strictEqual(par.length,1); assert.ok(par[0].km>100); // un RHA a 11 km no la cubre
 console.log('reglas OK');`);
 T(require);
