@@ -1034,7 +1034,7 @@ function filaRHA(o) {
 }
 // Tramos sin RHA: partes de las vías de referencia (OpenStreetMap) que ninguna ruta RHA cubre.
 // Un punto de la vía está cubierto si algún RHA (de cualquier estado, también prohibida) pasa a ≤ tolKm (máx. 1,1 km por el tamaño de la rejilla).
-// Solo se informan tramos de ≥ minKm seguidos. shortcut: distancia plana, suficiente en Colombia; no es routing.
+// Solo se informan tramos de ≥ minKm (10 km) seguidos. shortcut: distancia plana, suficiente en Colombia; no es routing.
 const kmPlano = (a, b) => Math.hypot((a.lat - b.lat) * 111.32, (a.lng - b.lng) * 111.32 * Math.cos((a.lat + b.lat) * Math.PI / 360));
 function densificar(p, pasoKm) {
   const o = [];
@@ -1044,7 +1044,7 @@ function densificar(p, pasoKm) {
   }
   return o;
 }
-function tramosSinRHA(vias, lineasRHA, tolKm = 1, minKm = 5) {
+function tramosSinRHA(vias, lineasRHA, tolKm = 1, minKm = 10) {
   const grid = new Map(), cel = p => Math.floor(p.lat * 100) + "," + Math.floor(p.lng * 100);
   for (const l of lineasRHA) for (const p of densificar(l, 0.3)) { const k = cel(p); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(p); }
   const cubierto = p => {
