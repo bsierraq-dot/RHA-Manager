@@ -175,6 +175,7 @@ legend{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--
     <details class="more" id="more"><summary>Más</summary>
       <div class="menu">
         <button id="b-fit">Ver todo en el mapa</button>
+        <button id="b-vial">Trazar rutas por carretera</button>
         <button id="b-xlsx">Exportar Excel (.xlsx)</button>
         <button id="b-kml">Exportar KML (Google Earth / My Maps)</button>
         <button id="b-geojson">Exportar GeoJSON (geojson.io)</button>
@@ -503,6 +504,29 @@ async function trazarPorCarretera(pts) {
     const g = dp(j.routes[0].geometry.coordinates.map(([x, y]) => [y, x]), 0.0001);
     return { trazado: g.flatMap(([a, b]) => [+a.toFixed(5), +b.toFixed(5)]), distanciaKm: +(j.routes[0].distance / 1000).toFixed(1) };
   } finally { clearTimeout(t); }
+}
+// Traza por carretera las rutas que aún son líneas rectas, de una en una y con pausa para no saturar el servicio público OSRM.
+let trazando = false;
+async function trazarPendientes() {
+  if (!WEB) return toast("El trazado por carretera solo funciona en la versión web alojada.");
+  if (trazando) return;
+  const pend = S.rha.filter(r => !r.trazado);
+  if (!pend.length) return toast("Todas las rutas ya tienen trazado por carretera.");
+  trazando = true; let stop = false; const mal = []; let ok = 0;
+  mAbrir(`<h2>Trazando rutas por carretera</h2><p id="tz-p" style="margin:0"></p><div class="hint">Usa el servicio público OSRM con datos de OpenStreetMap, una ruta por vez. No cierres esta página.</div>
+    <div class="row" style="justify-content:flex-end"><button id="tz-stop">Detener</button></div>`);
+  $("tz-stop").onclick = () => { stop = true; $("tz-stop").disabled = true; };
+  for (let i = 0; i < pend.length && !stop; i++) {
+    const r = pend[i]; $("tz-p").textContent = `Ruta ${i + 1} de ${pend.length}: ${r.nombre}`;
+    try { await saveDoc("rha", { ...r, ...(await trazarPorCarretera(rutaPts(r))), fuenteTrazado: "OSRM + OpenStreetMap", trazadoEn: new Date().toISOString() }); ok++; }
+    catch (e) { console.error(e); mal.push(r.nombre); }
+    await new Promise(res => setTimeout(res, 1100));
+  }
+  trazando = false; mCerrar(); render();
+  mAbrir(`<h2>Trazado por carretera</h2><p style="margin:0"><b>${ok}</b> rutas trazadas${stop ? " (detenido antes de terminar)" : ""}${mal.length ? `, <b>${mal.length}</b> no se pudieron trazar` : ""}.</p>
+    ${mal.length ? `<div class="hint">Siguen como línea recta discontinua (el servicio no encontró carretera cercana a alguno de sus puntos o no respondió):<br>${mal.slice(0, 10).map(esc).join("<br>")}${mal.length > 10 ? `<br>… y ${mal.length - 10} más` : ""}<br>Puedes reintentar con "Más → Trazar rutas por carretera".</div>` : ""}
+    <div class="row" style="justify-content:flex-end"><button class="pri" id="tz-ok">Cerrar</button></div>`);
+  $("tz-ok").onclick = mCerrar;
 }
 function matches(x) {
   const q = S.q.trim().toLowerCase();
@@ -865,11 +889,12 @@ async function importarTabla(file) {
     ${errores.length ? `<div class="hint"><b>${errores.length} filas con problemas, no se importan:</b><br>${errores.slice(0, 12).map(esc).join("<br>")}${errores.length > 12 ? `<br>… y ${errores.length - 12} más` : ""}</div>` : ""}
     ${nAmb ? `<div class="hint"><b>${nAmb} fechas son ambiguas</b> (día y mes ≤ 12, como 11/07/2024): se leyeron como MM/DD/AAAA. Revísalas, porque cambian el vencimiento.</div>` : ""}
     <div class="hint">Las coordenadas se copian tal cual. Una ruta con cambios se sobrescribe con lo del archivo; se conservan su identificador, su vencimiento oficial y su trazado por carretera si los puntos no cambiaron. Las rutas con fecha vencen emisión + 1 año.</div>
+    ${WEB ? `<label style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="i-vial" style="width:auto" checked>Trazar por carretera real las rutas sin trazado al terminar (tarda cerca de 1 s por ruta)</label>` : ""}
     <label style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="i-pois" style="width:auto">Añadir también ${nPois} puntos de peligro por kilómetro que aún no están</label>
     <div class="row" style="justify-content:flex-end"><button id="c-no">Cancelar</button><button id="c-si" class="pri" ${nRutas ? "" : "disabled"}>Aplicar ${nRutas} rutas</button></div>`);
   $("c-no").onclick = mCerrar;
   $("c-si").onclick = async () => {
-    const conPois = $("i-pois").checked, now = new Date().toISOString(); $("c-si").disabled = true;
+    const conPois = $("i-pois").checked, conVial = !!$("i-vial")?.checked, now = new Date().toISOString(); $("c-si").disabled = true;
     // Contadores locales: con la base compartida la lista tarda en actualizarse y nextId repetiría ids.
     let nr = parseInt(nextId("rha").slice(4), 10), np = parseInt(nextId("poi").slice(3), 10);
     const idR = () => "RHA-" + String(nr++).padStart(4, "0"), idP = () => "PI-" + String(np++).padStart(4, "0");
@@ -884,6 +909,7 @@ async function importarTabla(file) {
         if (conPois) for (const p of pois) await saveDoc("poi", { ...p, id: idP(), tipo: "zona_riesgo", estado: "abierto", fechaRegistro: rha.fechaEmision || HOY, observaciones: "", esPrueba: false, creadoEn: now, actualizadoEn: now });
       }
       mCerrar(); fitted = false; render(true); toast(`Datos actualizados: ${nRutas} rutas${conPois ? ` y ${nPois} puntos` : ""}`);
+      if (conVial) await trazarPendientes();
     } catch (e) { console.error(e); toast("No se pudo completar la actualización."); mCerrar(); }
   };
 }
@@ -931,6 +957,7 @@ $("b-xlsx").onclick = () => { $("more").open = false; exportarXlsx(); };
 $("b-import").onclick = () => { $("more").open = false; $("f-import").click(); };
 $("f-import").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) importar(f).catch(() => toast("No se pudo importar.")); };
 $("b-update").onclick = () => $("f-tabla").click();
+$("b-vial").onclick = () => { $("more").open = false; trazarPendientes().catch(() => { trazando = false; toast("No se pudo trazar."); }); };
 $("f-tabla").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) importarTabla(f).catch(err => { console.error(err); toast("No se pudo leer el archivo."); }); };
 $("b-kml").onclick = () => { $("more").open = false; exportarMapa("kml"); };
 $("b-geojson").onclick = () => { $("more").open = false; exportarMapa("geojson"); };
