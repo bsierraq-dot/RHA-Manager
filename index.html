@@ -1032,10 +1032,10 @@ function filaRHA(o) {
   }
   return { rha, pois, ambigua: !!emi && fechaAmbigua(t("FECHA")) };
 }
-// Huecos: tramos que ningún RHA cubre. Dos RHA "se conectan" si algún punto registrado de uno queda a ≤ tolKm de la línea del otro.
+// Huecos: tramos que ningún RHA cubre. Dos RHA "se conectan" si algún punto registrado de uno queda a ≤ tolKm (0,5 km) de la línea del otro.
 // Cada isla (grupo de RHA conectados) se une con su isla más cercana si está a ≤ maxKm en línea recta. Las rutas prohibidas no cuentan.
 const kmPlano = (a, b) => Math.hypot((a.lat - b.lat) * 111.32, (a.lng - b.lng) * 111.32 * Math.cos((a.lat + b.lat) * Math.PI / 360));
-function huecos(rutas, tolKm = 2, maxKm = 80) {
+function huecos(rutas, tolKm = 0.5, maxKm = 80) {
   const rs = rutas.filter(r => !r.prohibida), n = rs.length, pts = rs.map(rutaPts), lin = rs.map(rutaLinea);
   const mejor = (i, j) => { let b = { d: Infinity }; for (const [p, q] of [[i, j], [j, i]]) for (const a of pts[p]) for (const c of lin[q]) { const d = kmPlano(a, c); if (d < b.d) b = { d, a, b: c }; } return b; };
   const raiz = Array.from({ length: n }, (_, i) => i), buscar = i => (raiz[i] === i ? i : (raiz[i] = buscar(raiz[i])));
