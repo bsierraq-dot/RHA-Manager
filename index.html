@@ -832,6 +832,7 @@ legend{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--
   <div class="acts">
     <button class="pri" id="b-new-rha">+ Nuevo RHA</button>
     <button id="b-new-poi">+ Nuevo punto</button>
+    <button id="b-update" title="Carga el Excel/CSV de la lista de RHA y actualiza rutas existentes, añade las nuevas">↻ Actualizar datos</button><input type="file" id="f-tabla" accept=".csv,.xlsx,.xls" hidden>
     <details class="more" id="more"><summary>Más</summary>
       <div class="menu">
         <button id="b-fit">Ver todo en el mapa</button>
@@ -921,6 +922,8 @@ const addMonthsISO = (iso, n) => toISO(addMonthsUTC(parseISO(iso), n));
 const vencimiento = r => r.fechaVencimientoOficial || addMonthsISO(r.fechaEmision, 12);
 // El estado nunca se guarda: se calcula con la fecha de hoy.
 function estadoRHA(r, hoyISO) {
+  // Solo las rutas prohibidas pueden no tener fecha; nunca se declara vigente un RHA sin fechas.
+  if (!r.fechaVencimientoOficial && !r.fechaEmision) return { estado: "sin_fecha", dias: null, vence: null };
   const exp = parseISO(vencimiento(r)), hoy = parseISO(hoyISO);
   const dias = Math.round((exp - hoy) / MS);
   const estado = dias < 0 ? "vencido" : exp <= addMonthsUTC(hoy, 1) ? "proximo" : "vigente";
@@ -961,6 +964,70 @@ function dp(p, tol) {
     if (md > tol) { keep[mi] = 1; st.push([a, mi], [mi, b]); }
   }
   return p.filter((_, i) => keep[i]);
+}
+// ---- Importación del archivo real (CSV/Excel de la lista de RHA) ----
+// CSV con comillas y saltos de línea dentro de las celdas.
+function parseCSV(t) {
+  const rows = []; let r = [], f = "", q = false;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (q) { if (c === '"') { if (t[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+    else if (c === '"') q = true;
+    else if (c === ",") { r.push(f); f = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && t[i + 1] === "\n") i++; r.push(f); f = ""; rows.push(r); r = []; }
+    else f += c;
+  }
+  if (f !== "" || r.length) { r.push(f); rows.push(r); }
+  return rows;
+}
+// El archivo real mezcla formatos: casi todo es MM/DD/AAAA, pero algunas filas vienen DD/MM/AAAA.
+// Si el primer número pasa de 12 solo puede ser día; si ambos caben como mes, se asume MM/DD (ver fechaAmbigua).
+function fechaUS(s) {
+  const m = /^\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s*$/.exec(s || ""); if (!m) return null;
+  const [mes, dia] = +m[1] > 12 ? [m[2], m[1]] : [m[1], m[2]];
+  const iso = `${m[3]}-${pad(+mes)}-${pad(+dia)}`; return parseISO(iso) ? iso : null;
+}
+const fechaAmbigua = s => { const m = /^\s*(\d{1,2})\/(\d{1,2})\//.exec(s || ""); return !!m && +m[1] <= 12 && +m[2] <= 12 && m[1] !== m[2]; };
+// "lat, lng" o "lat lng" con punto decimal; null si no es una coordenada válida.
+function coordTxt(s) {
+  const p = String(s ?? "").trim().split(/[\s,;]+/).filter(Boolean);
+  if (p.length !== 2) return null;
+  const lat = Number(p[0]), lng = Number(p[1]); return coordOk(lat, lng) ? { lat, lng } : null;
+}
+const enColombia = p => p.lat >= -4.5 && p.lat <= 13.5 && p.lng >= -82 && p.lng <= -66;
+// Una fila (objeto por nombre de columna) -> {rha, pois} o {error}. Las coordenadas se copian tal cual, sin corregirlas.
+function filaRHA(o) {
+  const t = k => String(o[k] ?? "").trim();
+  const nombre = t("NOMBRERUTA"), prohibida = /prohibid|no\s*-?\s*go/i.test(nombre), emi = fechaUS(t("FECHA"));
+  if (!nombre) return { error: "sin nombre de ruta" };
+  const ini = coordTxt(o.PUNTOINICIAL), fin = coordTxt(o.PUNTOFINALCOORDENADAS);
+  if (!ini || !fin) return { error: "inicio o fin sin coordenadas válidas" };
+  const mid = [];
+  for (let i = 1; i <= 5; i++) {
+    const raw = t(`PUNTO${i}COOR`); if (!raw) continue;
+    const p = coordTxt(raw); if (!p) return { error: `punto intermedio ${i} con coordenadas inválidas` };
+    mid.push(p);
+  }
+  if (![ini, ...mid, fin].every(enColombia)) return { error: "coordenadas fuera de Colombia (¿falta un signo?)" };
+  if (!emi && !prohibida) return { error: "sin fecha de emisión válida" };
+  const obs = [["Geomercado", "GEOMERCADO"], ["Área", "AREA"], ["Tipo de carretera", "TIPOCARRETERA"], ["Seguridad vial", "SEGURIDADVIAL"], ["Velocidad local", "VELOCIDADLOCAL"], ["Restricciones de manejo", "RESTRICCIONMANEJO"]]
+    .filter(([, k]) => t(k)).map(([n, k]) => `${n}: ${t(k)}`).join(" · ");
+  const rec = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(i => t("RECOMENDACION" + i)).filter(x => x && !/^Recomendaci[oó]n \d$/.test(x));
+  const clave = [nombre, ini.lat, ini.lng, fin.lat, fin.lng].join("|");
+  const rha = {
+    nombre, descripcion: t("DESCRIPCIONGENERAL"), responsable: t("EVALUADOR"), observaciones: [obs, ...rec.map(x => "• " + x)].filter(Boolean).join("\n"),
+    fechaEmision: emi, fechaVencimientoOficial: null, prohibida, inicio: ini, intermedios: mid.map((p, i) => ({ orden: i + 1, ...p })), fin,
+    claveImport: clave
+  };
+  // Puntos de peligro por kilómetro: columnas KM<n>, KM<n>COOR (o COORDENADAS), KM<n>PELI, KM<n>RIES, KM<n>DETALLES.
+  const pois = [];
+  for (const b of Object.keys(o).filter(h => /^KM[A-Z]+$/.test(h) && ((h + "COOR") in o || (h + "COORDENADAS") in o))) {
+    const p = coordTxt(o[b + "COOR"] ?? o[b + "COORDENADAS"]); if (!p || !enColombia(p)) continue;
+    const pel = t(b + "PELI"), ries = t(b + "RIES"), det = t(b + "DETALLES");
+    pois.push({ nombre: (pel && !/^[\d.\s,-]+$/.test(pel) ? pel : "Punto de peligro").slice(0, 80), lat: p.lat, lng: p.lng,
+      descripcion: `Ruta: ${nombre} · km ${t(b) || "?"}${ries ? " · Riesgo " + ries : ""}${det ? "\n" + det : ""}`, claveImport: [clave, b, p.lat, p.lng].join("|") });
+  }
+  return { rha, pois, ambigua: !!emi && fechaAmbigua(t("FECHA")) };
 }
 /*RULES-END*/
 
@@ -1188,6 +1255,7 @@ function renderList() {
   }).join("");
 }
 function diasTxt(st) {
+  if (st.dias == null) return "sin fecha de emisión";
   const d = Math.abs(st.dias), u = d === 1 ? "día" : "días";
   return st.dias < 0 ? `vencido hace ${d} ${u}` : st.dias === 0 ? "vence hoy" : `faltan ${d} ${u}`;
 }
@@ -1204,9 +1272,9 @@ function renderDetail() {
     const st = estadoUI(x), mid = x.intermedios || [];
     dv.innerHTML = `<div class="det">${back}
       <div><div class="id">${esc(x.id)}${x.esPrueba ? '<span class="test">PRUEBA</span>' : ""}</div><h2>${esc(x.nombre)}</h2></div>
-      <div class="big ${st.estado}">${LABEL[st.estado]}<small>${x.prohibida ? `Vigencia del RHA: ${LABEL[st.vig].toLowerCase()}. ` : ""}${st.dias < 0 ? `Vencido desde hace ${-st.dias} ${st.dias === -1 ? "día" : "días"}` : st.dias === 0 ? "Vence hoy" : `Quedan ${st.dias} ${st.dias === 1 ? "día" : "días"}`}</small></div>
+      <div class="big ${st.estado}">${LABEL[st.estado]}<small>${x.prohibida && st.dias != null ? `Vigencia del RHA: ${LABEL[st.vig].toLowerCase()}. ` : ""}${st.dias == null ? "Sin fecha de emisión registrada" : st.dias < 0 ? `Vencido desde hace ${-st.dias} ${st.dias === -1 ? "día" : "días"}` : st.dias === 0 ? "Vence hoy" : `Quedan ${st.dias} ${st.dias === 1 ? "día" : "días"}`}</small></div>
       <dl><dt>Emisión</dt><dd>${fdate(x.fechaEmision)}</dd>
-      <dt>Vencimiento</dt><dd>${fdate(st.vence)} <span class="hint">${x.fechaVencimientoOficial ? "(fecha oficial)" : "(emisión + 1 año)"}</span></dd>
+      <dt>Vencimiento</dt><dd>${fdate(st.vence)} <span class="hint">${!st.vence ? "" : x.fechaVencimientoOficial ? "(fecha oficial)" : "(emisión + 1 año)"}</span></dd>
       <dt>Responsable</dt><dd>${esc(x.responsable) || "—"}</dd>
       <dt>Descripción</dt><dd>${esc(x.descripcion) || "—"}</dd>
       <dt>Observaciones</dt><dd>${esc(x.observaciones) || "—"}</dd></dl>
@@ -1291,7 +1359,7 @@ function formRHA(r) {
     if (n && S.rha.some(x => x.id === id)) errs.push(`Ya existe un RHA con el identificador ${id}.`);
     if (!val("f-nombre").trim()) errs.push("Escribe el nombre de la ruta.");
     const emi = val("f-emi"), ven = val("f-ven");
-    if (!parseISO(emi)) errs.push("La fecha de emisión es obligatoria y debe ser válida.");
+    if (!parseISO(emi) && !(!emi && $("f-proh").checked)) errs.push("La fecha de emisión es obligatoria y debe ser válida (solo una ruta prohibida puede quedar sin fecha).");
     if (ven && !parseISO(ven)) errs.push("La fecha de vencimiento oficial no es válida.");
     if (ven && parseISO(emi) && ven < emi) errs.push("El vencimiento oficial no puede ser anterior a la emisión.");
     const ini = { lat: num(val("f-ilat")), lng: num(val("f-ilng")) }, fin = { lat: num(val("f-flat")), lng: num(val("f-flng")) };
@@ -1312,7 +1380,7 @@ function formRHA(r) {
     }
     await saveDoc("rha", { ...trz,
       id, nombre: val("f-nombre").trim(), descripcion: val("f-desc").trim(), responsable: val("f-resp").trim(), observaciones: val("f-obs").trim(),
-      fechaEmision: emi, fechaVencimientoOficial: ven || null, prohibida: document.getElementById("f-proh").checked, inicio: ini,
+      claveImport: r?.claveImport || null, fechaEmision: emi || null, fechaVencimientoOficial: ven || null, prohibida: document.getElementById("f-proh").checked, inicio: ini,
       intermedios: mid.pts.map((p, i) => ({ orden: i + 1, ...p })), fin,
       esPrueba: !!r?.esPrueba, creadoEn: r?.creadoEn || now, actualizadoEn: now
     });
@@ -1415,18 +1483,76 @@ async function importar(file) {
   let ok = 0, mal = 0;
   const idOk = id => /^[A-Za-z0-9_-]+$/.test(String(id || ""));
   for (const r of Array.isArray(j.rha) ? j.rha : []) {
-    if (idOk(r.id) && r.nombre && parseISO(r.fechaEmision) && (!r.fechaVencimientoOficial || parseISO(r.fechaVencimientoOficial)) && okPt(r.inicio) && okPt(r.fin) && (r.intermedios || []).every(okPt)) { await saveDoc("rha", r); ok++; } else mal++;
+    if (idOk(r.id) && r.nombre && (r.prohibida && !r.fechaEmision || parseISO(r.fechaEmision)) && (!r.fechaVencimientoOficial || parseISO(r.fechaVencimientoOficial)) && okPt(r.inicio) && okPt(r.fin) && (r.intermedios || []).every(okPt)) { await saveDoc("rha", r); ok++; } else mal++;
   }
   for (const p of Array.isArray(j.puntos) ? j.puntos : []) {
     if (idOk(p.id) && p.nombre && TIPOS[p.tipo] && okPt(p)) { await saveDoc("poi", p); ok++; } else mal++;
   }
   toast(`Importados ${ok} registros${mal ? `; ${mal} omitidos por datos inválidos` : ""}`);
 }
+// Importa el CSV/Excel real de RHA. Muestra un resumen y no guarda nada hasta que la persona confirme.
+async function importarTabla(file) {
+  let rows;
+  if (/\.csv$/i.test(file.name)) rows = parseCSV((await file.text()).replace(/^\uFEFF/, ""));
+  else {
+    if (typeof XLSX === "undefined") return toast("No se cargó la librería de Excel.");
+    const wb = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true });
+    // Las fechas de Excel llegan como Date; se pasan a MM/DD/AAAA, el mismo formato del CSV.
+    rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: "" })
+      .map(r => r.map(v => v instanceof Date ? (d => `${pad(d.getMonth() + 1)}/${pad(d.getDate())}/${d.getFullYear()}`)(new Date(v.getTime() + 43200000)) : String(v)));
+  }
+  const H = (rows[0] || []).map(h => h.trim());
+  if (!H.includes("NOMBRERUTA") || !H.includes("PUNTOINICIAL")) return toast("El archivo no tiene las columnas NOMBRERUTA y PUNTOINICIAL.");
+  const porClave = new Map(S.rha.filter(r => r.claveImport).map(r => [r.claveImport, r])), poiYa = new Set(S.poi.map(p => p.claveImport).filter(Boolean));
+  const enArchivo = new Set(), nuevas = [], cambios = [], errores = [];
+  let iguales = 0, repetidas = 0, vacias = 0;
+  const CAMPOS = ["nombre", "descripcion", "responsable", "observaciones", "fechaEmision", "prohibida", "inicio", "intermedios", "fin"];
+  const huella = r => JSON.stringify(CAMPOS.map(k => r[k] ?? null));
+  rows.slice(1).forEach((r, i) => {
+    if (!r.some(c => c.trim())) { vacias++; return; }
+    const o = Object.fromEntries(H.map((h, j) => [h, r[j]])), res = filaRHA(o);
+    if (res.error) { if (o.NOMBRERUTA || o.PUNTOINICIAL) errores.push(`Fila ${i + 2}${o.NOMBRERUTA ? " (" + o.NOMBRERUTA.trim().slice(0, 40) + ")" : ""}: ${res.error}`); else vacias++; return; }
+    const k = res.rha.claveImport; if (enArchivo.has(k)) { repetidas++; return; } enArchivo.add(k);
+    res.pois = res.pois.filter(p => !poiYa.has(p.claveImport));
+    const viejo = porClave.get(k);
+    if (!viejo) nuevas.push(res); else if (huella(viejo) !== huella(res.rha)) cambios.push({ ...res, viejo }); else { iguales++; if (res.pois.length) cambios.push({ ...res, viejo, soloPois: true }); }
+  });
+  const ausentes = S.rha.filter(r => r.claveImport && !r.esPrueba && !enArchivo.has(r.claveImport)).length;
+  const todas = [...nuevas, ...cambios], nPois = todas.reduce((s, x) => s + x.pois.length, 0), nRutas = nuevas.length + cambios.filter(x => !x.soloPois).length;
+  const nAmb = todas.filter(x => x.ambigua && !x.soloPois).length, nProh = nuevas.filter(x => x.rha.prohibida).length;
+  mAbrir(`<h2>Actualizar datos desde ${esc(file.name)}</h2>
+    <p style="margin:0"><b>${nuevas.length}</b> rutas nuevas (${nProh} prohibidas) · <b>${cambios.filter(x => !x.soloPois).length}</b> con cambios · ${iguales} sin cambios${repetidas ? ` · ${repetidas} repetidas en el archivo` : ""}${vacias ? ` · ${vacias} filas vacías` : ""}.</p>
+    ${ausentes ? `<div class="hint">${ausentes} rutas cargadas antes ya no aparecen en el archivo. No se borran; elimínalas a mano si corresponde.</div>` : ""}
+    ${errores.length ? `<div class="hint"><b>${errores.length} filas con problemas, no se importan:</b><br>${errores.slice(0, 12).map(esc).join("<br>")}${errores.length > 12 ? `<br>… y ${errores.length - 12} más` : ""}</div>` : ""}
+    ${nAmb ? `<div class="hint"><b>${nAmb} fechas son ambiguas</b> (día y mes ≤ 12, como 11/07/2024): se leyeron como MM/DD/AAAA. Revísalas, porque cambian el vencimiento.</div>` : ""}
+    <div class="hint">Las coordenadas se copian tal cual. Una ruta con cambios se sobrescribe con lo del archivo; se conservan su identificador, su vencimiento oficial y su trazado por carretera si los puntos no cambiaron. Las rutas con fecha vencen emisión + 1 año.</div>
+    <label style="flex-direction:row;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="i-pois" style="width:auto">Añadir también ${nPois} puntos de peligro por kilómetro que aún no están</label>
+    <div class="row" style="justify-content:flex-end"><button id="c-no">Cancelar</button><button id="c-si" class="pri" ${nRutas ? "" : "disabled"}>Aplicar ${nRutas} rutas</button></div>`);
+  $("c-no").onclick = mCerrar;
+  $("c-si").onclick = async () => {
+    const conPois = $("i-pois").checked, now = new Date().toISOString(); $("c-si").disabled = true;
+    // Contadores locales: con la base compartida la lista tarda en actualizarse y nextId repetiría ids.
+    let nr = parseInt(nextId("rha").slice(4), 10), np = parseInt(nextId("poi").slice(3), 10);
+    const idR = () => "RHA-" + String(nr++).padStart(4, "0"), idP = () => "PI-" + String(np++).padStart(4, "0");
+    try {
+      for (const { rha, pois, viejo, soloPois } of todas) {
+        if (!soloPois) {
+          const igualPts = viejo && mismosPuntos(rutaPts(viejo), rutaPts(rha)), tz = igualPts ? viejo : {};
+          await saveDoc("rha", viejo
+            ? { ...viejo, ...rha, fechaVencimientoOficial: viejo.fechaVencimientoOficial ?? null, actualizadoEn: now, trazado: tz.trazado ?? null, distanciaKm: tz.distanciaKm ?? null, fuenteTrazado: tz.fuenteTrazado ?? null, trazadoEn: tz.trazadoEn ?? null }
+            : { ...rha, id: idR(), esPrueba: false, creadoEn: now, actualizadoEn: now, trazado: null, distanciaKm: null, fuenteTrazado: null, trazadoEn: null });
+        }
+        if (conPois) for (const p of pois) await saveDoc("poi", { ...p, id: idP(), tipo: "zona_riesgo", estado: "abierto", fechaRegistro: rha.fechaEmision || HOY, observaciones: "", esPrueba: false, creadoEn: now, actualizadoEn: now });
+      }
+      mCerrar(); fitted = false; render(true); toast(`Datos actualizados: ${nRutas} rutas${conPois ? ` y ${nPois} puntos` : ""}`);
+    } catch (e) { console.error(e); toast("No se pudo completar la actualización."); mCerrar(); }
+  };
+}
 // Rutas y puntos para verlos en mapas públicos. Coordenadas tal cual están guardadas; el orden de los puntos no cambia.
 async function exportarMapa(fmt) {
   if (!S.rha.length && !S.poi.length) return toast("No hay rutas ni puntos para exportar.");
   const x = t => String(t ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" }[c]));
-  const info = r => { const st = estadoUI(r); return { st, txt: `${LABEL[st.estado]} · Emisión ${r.fechaEmision} · Vence ${st.vence} · ${diasTxt(st)}${r.responsable ? " · Responsable: " + r.responsable : ""}` }; };
+  const info = r => { const st = estadoUI(r); return { st, txt: `${LABEL[st.estado]} · Emisión ${r.fechaEmision || "sin fecha"} · Vence ${st.vence || "—"} · ${diasTxt(st)}${r.responsable ? " · Responsable: " + r.responsable : ""}` }; };
   let out, name;
   if (fmt === "kml") {
     const kc = { vigente: "ff63a41f", proximo: "ff00b3f2", vencido: "ff2b36e5", prohibida: "ff111111" }; // KML usa aabbggrr
@@ -1465,6 +1591,8 @@ $("b-fit").onclick = () => { $("more").open = false; fitAll(); };
 $("b-xlsx").onclick = () => { $("more").open = false; exportarXlsx(); };
 $("b-import").onclick = () => { $("more").open = false; $("f-import").click(); };
 $("f-import").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) importar(f).catch(() => toast("No se pudo importar.")); };
+$("b-update").onclick = () => $("f-tabla").click();
+$("f-tabla").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) importarTabla(f).catch(err => { console.error(err); toast("No se pudo leer el archivo."); }); };
 $("b-kml").onclick = () => { $("more").open = false; exportarMapa("kml"); };
 $("b-geojson").onclick = () => { $("more").open = false; exportarMapa("geojson"); };
 $("b-export").onclick = () => { $("more").open = false; exportar(); };
