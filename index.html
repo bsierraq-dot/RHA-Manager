@@ -887,7 +887,7 @@ legend{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--
     <details class="ov capas" id="capas"><summary>Capas del mapa</summary><div class="cbody">
       <label><input type="checkbox" id="c-deps" checked>Departamentos</label>
       <label><input type="checkbox" id="c-ciu" checked>Ciudades principales</label>
-      <label><input type="checkbox" id="c-huecos" checked>Tramos sin RHA cerca de operaciones (POB)</label>
+      <label><input type="checkbox" id="c-huecos" checked>RHA pendiente por hacer (locaciones POB sin ruta)</label>
       <label><input type="checkbox" id="c-vias" checked>Vías principales (referencia, en gris)</label>
       <div class="row"><button id="v-all">Todas</button><button id="v-none">Ninguna</button></div>
       <div class="vr" id="vlist"></div>
@@ -1032,9 +1032,7 @@ function filaRHA(o) {
   }
   return { rha, pois, ambigua: !!emi && fechaAmbigua(t("FECHA")) };
 }
-// Tramos sin RHA: partes de las vías de referencia (OpenStreetMap) que ninguna ruta RHA cubre.
-// Un punto de la vía está cubierto si algún RHA (de cualquier estado, también prohibida) pasa a ≤ tolKm (máx. 1,1 km por el tamaño de la rejilla).
-// Solo se informan tramos de ≥ minKm (10 km) seguidos. shortcut: distancia plana, suficiente en Colombia; no es routing.
+// shortcut: distancia plana, suficiente en Colombia; no es routing.
 const kmPlano = (a, b) => Math.hypot((a.lat - b.lat) * 111.32, (a.lng - b.lng) * 111.32 * Math.cos((a.lat + b.lat) * Math.PI / 360));
 function densificar(p, pasoKm) {
   const o = [];
@@ -1044,28 +1042,18 @@ function densificar(p, pasoKm) {
   }
   return o;
 }
-function tramosSinRHA(vias, lineasRHA, tolKm = 1, minKm = 10) {
-  const grid = new Map(), cel = p => Math.floor(p.lat * 100) + "," + Math.floor(p.lng * 100);
-  for (const l of lineasRHA) for (const p of densificar(l, 0.3)) { const k = cel(p); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(p); }
-  const cubierto = p => {
-    const a = Math.floor(p.lat * 100), b = Math.floor(p.lng * 100);
-    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (const q of grid.get((a + i) + "," + (b + j)) || []) if (kmPlano(p, q) <= tolKm) return true;
-    return false;
-  };
-  const out = [];
-  for (const v of vias) for (const flat of v.lineas) {
-    let run = [];
-    const cerrar = () => { let km = 0; for (let i = 1; i < run.length; i++) km += kmPlano(run[i - 1], run[i]); if (km >= minKm) out.push({ ref: v.ref, nombre: v.nombre, km: +km.toFixed(1), pts: run.map(p => [p.lat, p.lng]) }); run = []; };
-    for (const p of densificar(unflatPts(flat), 0.5)) cubierto(p) ? cerrar() : run.push(p);
-    cerrar();
-  }
-  return out;
-}
-// Solo se muestran los tramos pendientes a ≤ radioKm de una locación activa del POB; sin locaciones cargadas no se muestra ninguno.
-// shortcut: se conserva el tramo entero si alguno de sus puntos queda cerca, sin recortarlo; recortar si se ven tramos muy largos.
-function tramosCercaDeOperacion(tramos, locs, radioKm = 25) {
-  if (!locs.length) return [];
-  return tramos.filter(t => t.pts.some(([lat, lng]) => locs.some(l => kmPlano({ lat, lng }, l) <= radioKm)));
+// Para cada locación activa (POB): ¿alguna ruta RHA pasa a ≤ conectaKm? Si no, "RHA pendiente por hacer": se une con la ruta RHA más cercana
+// (si está a ≤ maxKm). `rutas` = [{id, pts:[{lat,lng}]}]; `firma` identifica el destino para no volver a trazar lo que no cambió.
+// shortcut: la unión se mide en línea recta para elegir destino; el trazado por carretera lo calcula OSRM después.
+function accesosPOB(locs, rutas, conectaKm = 3, maxKm = 150) {
+  const lineas = rutas.map(r => ({ id: r.id, pts: densificar(r.pts, 0.5) }));
+  return locs.map(l => {
+    let b = { d: Infinity };
+    for (const r of lineas) for (const p of r.pts) { const d = kmPlano(l, p); if (d < b.d) b = { d, rha: r.id, p }; }
+    if (b.d > maxKm) return { id: l.id, rha: null, conectada: false };
+    const hasta = { lat: b.p.lat, lng: b.p.lng };
+    return { id: l.id, rha: b.rha, km: +b.d.toFixed(1), conectada: b.d <= conectaKm, desde: { lat: l.lat, lng: l.lng }, hasta, firma: `${b.rha}@${hasta.lat.toFixed(4)},${hasta.lng.toFixed(4)}` };
+  });
 }
 // Coordenadas en grados-minutos-segundos como llegan en el POB: 4°7"42.04'N 73°36'43.2"W, 73°37,30"W, 3° 50' 33.1" N, 73° 45' 39.3" W.
 // null si no hay exactamente una latitud y una longitud claras y dentro de Colombia.
@@ -1083,18 +1071,25 @@ function dmsCoord(s) {
   return coordOk(p.lat, p.lng) && enColombia(p) ? p : null;
 }
 // Hoja del POB semanal: filas de región (solo col. A, "Región …"), encabezados, y una fila por persona; la locación va en la primera.
-// Devuelve las locaciones con coordenadas (una por nombre+coordenada) y los nombres sin coordenadas válidas. Los nombres de personas no se leen.
+// Devuelve las locaciones con coordenadas (una por nombre+coordenada, con sus personas: nombre, cargo y empresa) y los nombres sin coordenadas válidas.
+// No se leen teléfonos, EPS ni nacionalidad.
 function filasPOB(rows) {
-  const t = c => String(c ?? "").replace(/\s+/g, " ").trim(), locs = [], sin = new Set(), vistos = new Set();
-  let region = "";
+  const t = c => String(c ?? "").replace(/\s+/g, " ").trim(), locs = [], sin = new Set(), porClave = new Map();
+  let region = "", act = null, emp = ""; // act = locación vigente; null si no tiene coordenadas
   for (const r of rows) {
     const a = t(r[0]), loc = t(r[1]);
-    if (a && !/^\d+$/.test(a) && !loc) { if (/regi[oó]n/i.test(a)) region = a.replace(/^POB\s*-\s*/i, "").replace(/^Regi[oó]n\s*/i, ""); continue; }
-    if (!loc || /^locaci[oó]n$/i.test(loc)) continue;
-    const c = dmsCoord(r[11]) || coordTxt(r[11]);
-    if (!c || !enColombia(c)) { sin.add(loc); continue; }
-    const k = loc.toLowerCase() + "|" + c.lat + "|" + c.lng; if (vistos.has(k)) continue; vistos.add(k);
-    locs.push({ nombre: loc, mun: t(r[3]), region, lat: c.lat, lng: c.lng, clave: "pob|" + k });
+    if (a && !/^\d+$/.test(a) && !loc) { if (/regi[oó]n/i.test(a)) region = a.replace(/^POB\s*-\s*/i, "").replace(/^Regi[oó]n\s*/i, ""); act = null; continue; }
+    if (/^locaci[oó]n$/i.test(loc)) { act = null; continue; }
+    if (loc) {
+      emp = ""; const c = dmsCoord(r[11]) || coordTxt(r[11]);
+      if (!c || !enColombia(c)) { sin.add(loc); act = null; }
+      else {
+        const k = loc.toLowerCase() + "|" + c.lat + "|" + c.lng; act = porClave.get(k);
+        if (!act) { act = { nombre: loc, mun: t(r[3]), region, lat: c.lat, lng: c.lng, clave: "pob|" + k, personas: [] }; porClave.set(k, act); locs.push(act); }
+      }
+    }
+    if (t(r[2])) emp = t(r[2]); // la empresa/división de una fila rige para las siguientes de la misma locación
+    if (act && t(r[4])) act.personas.push({ n: t(r[4]), c: t(r[7]), e: emp });
   }
   return { locs, sin: [...sin].filter(n => !locs.some(l => l.nombre === n)) };
 }
@@ -1175,8 +1170,13 @@ if (WEB) {
   const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(map);
   const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Imágenes © Esri" });
   const topo = L.tileLayer("https://tile.opentopomap.org/{z}/{x}/{y}.png", { maxZoom: 17, attribution: "© OpenTopoMap (CC-BY-SA)" });
-  L.control.layers({ "Calles": osm, "Satélite": sat, "Relieve": topo }, null, { position: "topleft" }).addTo(map);
+  // Alternativas sin clave por si OpenStreetMap falla o está bloqueado en la red. Google Maps solo se puede usar con su API (clave y facturación).
+  const carto = L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "© OpenStreetMap © CARTO" });
+  const esri = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Mapa © Esri" });
+  L.control.layers({ "Calles": osm, "Calles (CARTO)": carto, "Calles (Esri)": esri, "Satélite": sat, "Relieve": topo }, null, { position: "topleft" }).addTo(map);
 }
+// Leaflet solo mide el contenedor al crearlo: si la página cambia de forma después (aviso amarillo, tipografías, pantalla pequeña), el mapa queda desfasado.
+new ResizeObserver(() => map.invalidateSize()).observe($("map"));
 map.attributionControl.setPrefix("Leaflet");
 map.attributionControl.addAttribution("Vías y ciudades © colaboradores de OpenStreetMap (ODbL) · Departamentos: Natural Earth");
 map.fitBounds([[-4.3, -79.1], [13.5, -66.8]]);
@@ -1235,13 +1235,18 @@ async function trazarPorCarretera(pts) {
     return { trazado: g.flatMap(([a, b]) => [+a.toFixed(5), +b.toFixed(5)]), distanciaKm: +(j.routes[0].distance / 1000).toFixed(1) };
   } finally { clearTimeout(t); }
 }
-// Traza por carretera las rutas que aún son líneas rectas, de una en una y con pausa para no saturar el servicio público OSRM.
-// auto=true: segundo plano, sin ventana, y no reintenta en menos de 24 h las rutas que ya fallaron.
+// Reparte `items` entre 3 trabajadores, con 1 s de pausa entre consultas de cada uno (≈1 consulta/s en total: uso razonable del OSRM público).
+async function enParalelo(items, parar, fn) {
+  let i = 0;
+  await Promise.all([0, 1, 2].map(async () => { while (i < items.length && !parar()) { await fn(items[i++]); await new Promise(res => setTimeout(res, 1000)); } }));
+}
+// Traza por carretera las rutas que aún son líneas rectas.
+// auto=true: segundo plano, sin ventana, y no reintenta en menos de 30 min las rutas que ya fallaron.
 let trazando = false;
 async function trazarPendientes(auto = false) {
   if (!WEB) return auto || toast("El trazado por carretera solo funciona en la versión web alojada.");
   if (trazando) return;
-  const pend = S.rha.filter(r => !r.trazado && (!auto || !r.trazadoIntento || Date.now() - Date.parse(r.trazadoIntento) > 864e5));
+  const pend = S.rha.filter(r => !r.trazado && (!auto || !r.trazadoIntento || Date.now() - Date.parse(r.trazadoIntento) > 18e5));
   if (!pend.length) return auto || toast("Todas las rutas ya tienen trazado por carretera.");
   trazando = true; let stop = false, seguidos = 0; const mal = []; let ok = 0;
   if (!auto) {
@@ -1249,14 +1254,13 @@ async function trazarPendientes(auto = false) {
       <div class="row" style="justify-content:flex-end"><button id="tz-stop">Detener</button></div>`);
     $("tz-stop").onclick = () => { stop = true; $("tz-stop").disabled = true; };
   }
-  for (let i = 0; i < pend.length && !stop; i++) {
-    const r = pend[i], txt = `Trazando por carretera: ruta ${i + 1} de ${pend.length}`;
+  let n = 0;
+  await enParalelo(pend, () => stop, async r => {
+    const txt = `Trazando por carretera: ruta ${++n} de ${pend.length}`;
     if (auto) toast(txt); else $("tz-p").textContent = `${txt}: ${r.nombre}`;
     try { await saveDoc("rha", { ...r, ...(await trazarPorCarretera(rutaPts(r))), fuenteTrazado: "OSRM + OpenStreetMap", trazadoEn: new Date().toISOString(), trazadoIntento: null }); ok++; seguidos = 0; }
-    catch (e) { console.error(e); mal.push(r.nombre); seguidos++; await saveDoc("rha", { ...r, trazadoIntento: new Date().toISOString() }); }
-    if (seguidos >= 3) { stop = true; break; } // el servicio no responde: no seguir esperando 25 s por ruta
-    await new Promise(res => setTimeout(res, 1100));
-  }
+    catch (e) { console.error(e); mal.push(r.nombre); await saveDoc("rha", { ...r, trazadoIntento: new Date().toISOString() }); if (++seguidos >= 3) stop = true; } // el servicio no responde: no seguir esperando 25 s por ruta
+  });
   trazando = false; if (!auto) mCerrar(); render();
   const cortado = seguidos >= 3;
   if (auto && !mal.length) return toast(`${ok} rutas trazadas por carretera`);
@@ -1266,15 +1270,30 @@ async function trazarPendientes(auto = false) {
     <div class="row" style="justify-content:flex-end"><button class="pri" id="tz-ok">Cerrar</button></div>`);
   $("tz-ok").onclick = mCerrar;
 }
-// Los tramos sin RHA se recalculan solo si cambian las rutas (firma de id + trazado).
-let hMemo = { sig: "", val: [] };
+// Accesos de las locaciones del POB: se recalculan solo si cambian las rutas o las locaciones (firma de id + trazado). Una ruta prohibida no cuenta como conexión.
+let aMemo = { sig: "", val: [] };
 const locsPOB = () => S.poi.filter(p => p.fuente === "POB");
-const huecosActuales = () => {
-  const L = locsPOB(), sig = S.rha.map(r => r.id + ":" + (r.trazado ? r.trazado.length : 0) + ":" + (r.actualizadoEn || "")).join("|") + "#" + L.map(p => p.id).join(",");
-  if (sig !== hMemo.sig) hMemo = { sig, val: tramosCercaDeOperacion(tramosSinRHA(BASE.vias, S.rha.map(rutaLinea)), L) };
-  return hMemo.val;
+const accesosActuales = () => {
+  const L = locsPOB(), R = S.rha.filter(r => !r.prohibida), sig = R.map(r => r.id + ":" + (r.trazado ? r.trazado.length : 0) + ":" + (r.actualizadoEn || "")).join("|") + "#" + L.map(p => p.id + p.lat + p.lng).join(",");
+  if (sig !== aMemo.sig) aMemo = { sig, val: accesosPOB(L, R.map(r => ({ id: r.id, pts: rutaLinea(r) }))) };
+  return aMemo.val;
 };
-const autoTrazar = () => trazarPendientes(true);
+// Traza por carretera la unión de cada locación sin RHA con la ruta RHA más cercana (misma regla de 3 consultas a la vez que las rutas).
+let trazandoAcc = false;
+async function trazarAccesos() {
+  if (!WEB || trazandoAcc || trazando) return;
+  const pend = accesosActuales().filter(a => { const p = S.poi.find(x => x.id === a.id); return !a.conectada && a.rha && p && p.acceso?.firma !== a.firma && (!p.accesoIntento || Date.now() - Date.parse(p.accesoIntento) > 18e5); });
+  if (!pend.length) return;
+  trazandoAcc = true; let seguidos = 0, n = 0;
+  await enParalelo(pend, () => seguidos >= 3, async a => {
+    toast(`Trazando accesos de locaciones: ${++n} de ${pend.length}`);
+    const p = S.poi.find(x => x.id === a.id);
+    try { await saveDoc("poi", { ...p, acceso: { ...(await trazarPorCarretera([a.desde, a.hasta])), rha: a.rha, firma: a.firma, en: new Date().toISOString() }, accesoIntento: null }); seguidos = 0; }
+    catch (e) { console.error(e); await saveDoc("poi", { ...p, accesoIntento: new Date().toISOString() }); seguidos++; }
+  });
+  trazandoAcc = false;
+}
+const autoTrazar = async () => { await trazarPendientes(true); await trazarAccesos(); };
 function matches(x) {
   const q = S.q.trim().toLowerCase();
   return !q || x.id.toLowerCase().includes(q) || (x.nombre || "").toLowerCase().includes(q);
@@ -1305,19 +1324,21 @@ function renderMap() {
       .bindTooltip(`Intermedio ${i + 1}`, { permanent: true, direction: "top", offset: [0, -4] }).addTo(layer));
   }
   if (WEB && $("c-huecos").checked && S.filtro === "todos" && !S.q.trim()) {
-    const z = map.getZoom();
-    for (const h of huecosActuales()) {
-      L.polyline(h.pts, { color: "#fff", weight: 7, opacity: .8, interactive: false }).addTo(layer);
-      L.polyline(h.pts, { color: COLOR.vencido, weight: 4, opacity: .95, dashArray: "1 9", lineCap: "round", bubblingMouseEvents: false })
-        .bindTooltip(`RHA pendiente por hacer<br>Ruta ${esc(h.ref)}${h.nombre ? " · " + esc(h.nombre) : ""} · ~${h.km} km sin RHA`, { sticky: true }).addTo(layer);
-      if (z >= 8 && h.km >= 15) L.circleMarker(h.pts[Math.floor(h.pts.length / 2)], { radius: 1, opacity: 0, fillOpacity: 0, interactive: false })
+    const z = map.getZoom(), porId = new Map(S.poi.map(p => [p.id, p]));
+    for (const a of accesosActuales()) {
+      const p = porId.get(a.id); if (!p || a.conectada || !a.rha) continue;
+      const ok = p.acceso && p.acceso.firma === a.firma, ll = ok ? unflatPts(p.acceso.trazado).map(q => [q.lat, q.lng]) : [[a.desde.lat, a.desde.lng], [a.hasta.lat, a.hasta.lng]];
+      L.polyline(ll, { color: "#fff", weight: 7, opacity: .8, interactive: false }).addTo(layer);
+      L.polyline(ll, { color: COLOR.vencido, weight: 4, opacity: .95, dashArray: "1 9", lineCap: "round", bubblingMouseEvents: false })
+        .bindTooltip(`RHA pendiente por hacer<br>${esc(p.nombre)} → ${esc(a.rha)} · ${ok ? "~" + p.acceso.distanciaKm + " km por carretera" : "~" + a.km + " km en línea recta (sin trazar aún)"}`, { sticky: true }).addTo(layer);
+      if (z >= 8) L.circleMarker(ll[Math.floor(ll.length / 2)], { radius: 1, opacity: 0, fillOpacity: 0, interactive: false })
         .bindTooltip("RHA pendiente por hacer", { permanent: true, direction: "top", className: "citylbl" }).addTo(layer);
     }
   }
   for (const p of poiVisibles()) {
     const sel = S.sel && S.sel.kind === "poi" && S.sel.id === p.id;
     L.marker([p.lat, p.lng], { icon: pinIcon(p, sel), bubblingMouseEvents: false, keyboard: false })
-      .bindTooltip(`${(TIPOS[p.tipo] || TIPOS.otro).n} · ${p.nombre}`).on("click", () => select("poi", p.id)).addTo(layer);
+      .bindTooltip(`${(TIPOS[p.tipo] || TIPOS.otro).n} · ${p.nombre}${p.personas ? ` · ${p.personas.length} personas` : ""}`).on("click", () => select("poi", p.id)).addTo(layer);
   }
 }
 function allPoints() {
@@ -1371,7 +1392,7 @@ function renderList() {
       return `<button class="item${on}" data-k="rha" data-id="${esc(x.id)}"><span class="bar" style="background:${COLOR[st.estado]}"></span><span class="t">${esc(x.nombre)}${x.esPrueba ? '<span class="test">PRUEBA</span>' : ""}</span><span class="pill ${st.estado}">${LABEL[st.estado]}</span><span class="s"><span class="mono">${esc(x.id)}</span> · ${diasTxt(st)}</span></button>`;
     }
     const t = TIPOS[x.tipo] || TIPOS.otro;
-    return `<button class="item${on}" data-k="poi" data-id="${esc(x.id)}"><span class="bar" style="background:${t.c}"></span><span class="t">${esc(x.nombre)}${x.esPrueba ? '<span class="test">PRUEBA</span>' : ""}</span><span class="pill n">${esc(t.n)}</span><span class="s"><span class="mono">${esc(x.id)}</span>${x.estado ? " · " + ESTADOS_POI[x.estado] : ""}</span></button>`;
+    return `<button class="item${on}" data-k="poi" data-id="${esc(x.id)}"><span class="bar" style="background:${t.c}"></span><span class="t">${esc(x.nombre)}${x.esPrueba ? '<span class="test">PRUEBA</span>' : ""}</span><span class="pill n">${esc(t.n)}</span><span class="s"><span class="mono">${esc(x.id)}</span>${x.estado ? " · " + ESTADOS_POI[x.estado] : ""}${x.personas ? " · " + x.personas.length + " personas" : ""}</span></button>`;
   }).join("");
 }
 function diasTxt(st) {
@@ -1381,6 +1402,14 @@ function diasTxt(st) {
 }
 const cc = p => `${p.lat}, ${p.lng}`;
 
+// Locación del POB: si una ruta RHA la conecta y quiénes están a bordo (nombre, cargo, empresa).
+function fichaPOB(x) {
+  const a = S.rha.length ? accesosActuales().find(i => i.id === x.id) : null, ps = x.personas || [];
+  const acc = !a ? "" : a.conectada ? `<div class="note">Conectada: la ruta ${esc(a.rha)} pasa a ${a.km} km.</div>`
+    : a.rha ? `<div class="note"><b>RHA pendiente por hacer:</b> ninguna ruta RHA pasa a menos de 3 km. La más cercana es ${esc(a.rha)}, a ${a.km} km en línea recta${x.acceso && x.acceso.firma === a.firma ? ` (${x.acceso.distanciaKm} km por carretera)` : ""}.</div>`
+    : `<div class="note"><b>RHA pendiente por hacer:</b> no hay ninguna ruta RHA a menos de 150 km.</div>`;
+  return `${acc}<h3>Personas a bordo (${ps.length})</h3>${ps.length ? `<ul class="pts">${ps.map(p => `<li><span>${esc(p.n)}</span><span>${esc([p.c, p.e].filter(Boolean).join(" · "))}</span></li>`).join("")}</ul>` : `<div class="hint">El POB no lista personas en esta locación.</div>`}`;
+}
 function renderDetail() {
   const dv = $("detailview"), lv = $("listview");
   const x = S.sel && S[S.sel.kind].find(i => i.id === S.sel.id);
@@ -1415,6 +1444,7 @@ function renderDetail() {
       <dt>Registro</dt><dd>${fdate(x.fechaRegistro)}</dd>
       <dt>Descripción</dt><dd>${esc(x.descripcion) || "—"}</dd>
       <dt>Observaciones</dt><dd>${esc(x.observaciones) || "—"}</dd></dl>
+      ${x.fuente === "POB" ? fichaPOB(x) : ""}
       ${actions}</div>`;
   }
   $("d-back").onclick = () => select(null);
@@ -1612,22 +1642,25 @@ async function importar(file) {
 }
 // POB semanal: las locaciones del archivo son las activas. Reemplaza las del POB anterior (las que ya no están se eliminan, con confirmación).
 function importarPOB(archivo, { locs, sin }) {
-  const previas = S.poi.filter(p => p.fuente === "POB"), ya = new Set(previas.map(p => p.claveImport)), hay = new Set(locs.map(l => l.clave));
-  const nuevas = locs.filter(l => !ya.has(l.clave)), quitar = previas.filter(p => !hay.has(p.claveImport));
+  const previas = new Map(S.poi.filter(p => p.fuente === "POB").map(p => [p.claveImport, p])), hay = new Set(locs.map(l => l.clave));
+  const nuevas = locs.filter(l => !previas.has(l.clave)), quitar = [...previas.values()].filter(p => !hay.has(p.claveImport));
+  const cambian = locs.filter(l => previas.has(l.clave) && JSON.stringify(previas.get(l.clave).personas || []) !== JSON.stringify(l.personas)), nPers = locs.reduce((s, l) => s + l.personas.length, 0);
   mAbrir(`<h2>Actualizar POB desde ${esc(archivo)}</h2>
-    <p style="margin:0"><b>${locs.length}</b> locaciones activas con coordenadas: <b>${nuevas.length}</b> nuevas, ${locs.length - nuevas.length} ya estaban.</p>
+    <p style="margin:0"><b>${locs.length}</b> locaciones activas con coordenadas y <b>${nPers}</b> personas a bordo: <b>${nuevas.length}</b> nuevas, ${cambian.length} con cambios de personas, ${locs.length - nuevas.length - cambian.length} sin cambios.</p>
     ${quitar.length ? `<div class="hint"><b>${quitar.length} locaciones del POB anterior ya no aparecen y se eliminarán:</b><br>${quitar.slice(0, 8).map(p => esc(p.nombre)).join("<br>")}${quitar.length > 8 ? `<br>… y ${quitar.length - 8} más` : ""}</div>` : ""}
     ${sin.length ? `<div class="hint"><b>${sin.length} locaciones sin coordenadas válidas, no se importan</b> (dicen "Zona Urbana" o están vacías):<br>${sin.slice(0, 8).map(esc).join("<br>")}${sin.length > 8 ? `<br>… y ${sin.length - 8} más` : ""}</div>` : ""}
-    <div class="hint">Se guardan como "Locación activa (POB)", sin nombres de personas ni teléfonos. Los tramos sin RHA solo se marcan cerca de estas locaciones.</div>
-    <div class="row" style="justify-content:flex-end"><button id="c-no">Cancelar</button><button id="c-si" class="pri" ${nuevas.length || quitar.length ? "" : "disabled"}>Aplicar</button></div>`);
+    <div class="hint">Cada locación se guarda como "Locación activa (POB)" con sus personas (nombre, cargo y empresa; no se guardan teléfonos, EPS ni nacionalidad). Las que ninguna ruta RHA conecta (a menos de 3 km) se unen con la ruta RHA más cercana en línea roja punteada, trazada por carretera.</div>
+    <div class="row" style="justify-content:flex-end"><button id="c-no">Cancelar</button><button id="c-si" class="pri" ${nuevas.length || quitar.length || cambian.length ? "" : "disabled"}>Aplicar</button></div>`);
   $("c-no").onclick = mCerrar;
   $("c-si").onclick = async () => {
     $("c-si").disabled = true; const now = new Date().toISOString();
     let np = parseInt(nextId("poi").slice(3), 10);
     try {
-      for (const l of nuevas) await saveDoc("poi", { id: "PI-" + String(np++).padStart(4, "0"), nombre: l.nombre, tipo: "locacion", lat: l.lat, lng: l.lng, descripcion: `POB · ${[l.region, l.mun].filter(Boolean).join(" · ")}`, fechaRegistro: HOY, observaciones: "", estado: "", fuente: "POB", claveImport: l.clave, esPrueba: false, creadoEn: now, actualizadoEn: now });
+      for (const l of nuevas) await saveDoc("poi", { id: "PI-" + String(np++).padStart(4, "0"), nombre: l.nombre, tipo: "locacion", lat: l.lat, lng: l.lng, descripcion: `POB · ${[l.region, l.mun].filter(Boolean).join(" · ")}`, fechaRegistro: HOY, observaciones: "", estado: "", fuente: "POB", claveImport: l.clave, personas: l.personas, esPrueba: false, creadoEn: now, actualizadoEn: now });
+      for (const l of cambian) await saveDoc("poi", { ...previas.get(l.clave), personas: l.personas, actualizadoEn: now });
       for (const p of quitar) await delDoc("poi", p.id);
-      mCerrar(); fitted = false; render(true); toast(`POB actualizado: ${nuevas.length} nuevas, ${quitar.length} eliminadas`);
+      mCerrar(); fitted = false; render(true); toast(`POB actualizado: ${nuevas.length} nuevas, ${cambian.length} con cambios, ${quitar.length} eliminadas`);
+      autoTrazar();
     } catch (e) { console.error(e); toast("No se pudo completar la actualización del POB."); mCerrar(); }
   };
 }
