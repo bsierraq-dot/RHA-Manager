@@ -880,12 +880,14 @@ legend{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--
       <span class="ln"><i style="background:#f2b300"></i>Próximo a vencer (≤ 1 mes)</span>
       <span class="ln"><i style="background:#e5362b"></i>Vencido</span>
       <span class="ln"><i style="background:#111;box-shadow:0 0 0 1.5px #fff"></i>Ruta prohibida</span>
+      <span class="ln"><i style="background:repeating-linear-gradient(90deg,#e5362b 0 3px,transparent 3px 8px)"></i>RHA pendiente por hacer</span>
       <b style="margin-top:4px">Puntos de interés</b>
       <span class="ln"><span class="lp"></span>Ver tipos en cada marcador</span>
     </div>
     <details class="ov capas" id="capas"><summary>Capas del mapa</summary><div class="cbody">
       <label><input type="checkbox" id="c-deps" checked>Departamentos</label>
       <label><input type="checkbox" id="c-ciu" checked>Ciudades principales</label>
+      <label><input type="checkbox" id="c-huecos" checked>Tramos sin RHA (pendientes)</label>
       <label><input type="checkbox" id="c-vias" checked>Vías principales (referencia, en gris)</label>
       <div class="row"><button id="v-all">Todas</button><button id="v-none">Ninguna</button></div>
       <div class="vr" id="vlist"></div>
@@ -1030,6 +1032,25 @@ function filaRHA(o) {
   }
   return { rha, pois, ambigua: !!emi && fechaAmbigua(t("FECHA")) };
 }
+// Huecos: tramos que ningún RHA cubre. Dos RHA "se conectan" si algún punto registrado de uno queda a ≤ tolKm de la línea del otro.
+// Cada isla (grupo de RHA conectados) se une con su isla más cercana si está a ≤ maxKm en línea recta. Las rutas prohibidas no cuentan.
+const kmPlano = (a, b) => Math.hypot((a.lat - b.lat) * 111.32, (a.lng - b.lng) * 111.32 * Math.cos((a.lat + b.lat) * Math.PI / 360));
+function huecos(rutas, tolKm = 2, maxKm = 80) {
+  const rs = rutas.filter(r => !r.prohibida), n = rs.length, pts = rs.map(rutaPts), lin = rs.map(rutaLinea);
+  const mejor = (i, j) => { let b = { d: Infinity }; for (const [p, q] of [[i, j], [j, i]]) for (const a of pts[p]) for (const c of lin[q]) { const d = kmPlano(a, c); if (d < b.d) b = { d, a, b: c }; } return b; };
+  const raiz = Array.from({ length: n }, (_, i) => i), buscar = i => (raiz[i] === i ? i : (raiz[i] = buscar(raiz[i])));
+  const par = {};
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const m = mejor(i, j); if (m.d <= tolKm) raiz[buscar(i)] = buscar(j); else par[i + "," + j] = m; }
+  const cerca = {}; // mejor enlace de cada isla con las demás
+  for (const k in par) {
+    const [i, j] = k.split(",").map(Number), A = buscar(i), B = buscar(j), m = par[k];
+    if (A === B || m.d > maxKm) continue;
+    for (const [x, y] of [[A, B], [B, A]]) if (!cerca[x] || m.d < cerca[x].d) cerca[x] = { d: m.d, a: m.a, b: m.b, de: rs[i].id, a_: rs[j].id, y };
+  }
+  const vistos = new Set(), out = [];
+  for (const x in cerca) { const h = cerca[x], k = [x, h.y].sort().join("-"); if (vistos.has(k)) continue; vistos.add(k); out.push({ a: h.a, b: h.b, km: +h.d.toFixed(1), de: h.de, hacia: h.a_ }); }
+  return out;
+}
 /*RULES-END*/
 
 /* ---------- estado y persistencia ---------- */
@@ -1147,7 +1168,7 @@ function drawCities() {
 }
 map.on("zoomend", drawCities);
 $("c-deps").onchange = e => e.target.checked ? gDeps.addTo(map) : map.removeLayer(gDeps);
-$("c-vias").onchange = drawVias; $("c-ciu").onchange = drawCities;
+$("c-huecos").onchange = renderMap; $("c-vias").onchange = drawVias; $("c-ciu").onchange = drawCities;
 $("vlist").onchange = e => { const r = e.target.dataset.r; if (!r) return; e.target.checked ? rutasOff.delete(r) : rutasOff.add(r); drawVias(); };
 const setAll = on => { document.querySelectorAll("#vlist input").forEach(i => { i.checked = on; on ? rutasOff.delete(i.dataset.r) : rutasOff.add(i.dataset.r); }); drawVias(); };
 $("v-all").onclick = () => setAll(true); $("v-none").onclick = () => setAll(false);
@@ -1197,6 +1218,29 @@ async function trazarPendientes(auto = false) {
     <div class="row" style="justify-content:flex-end"><button class="pri" id="tz-ok">Cerrar</button></div>`);
   $("tz-ok").onclick = mCerrar;
 }
+// Los huecos se recalculan solo si cambian las rutas; su trazado por carretera se guarda en este navegador (clave: coordenadas de sus extremos).
+let hMemo = { sig: "", val: [] };
+const huecosActuales = () => {
+  const sig = S.rha.map(r => r.id + ":" + (r.trazado ? r.trazado.length : 0) + ":" + (r.prohibida ? 1 : 0) + ":" + (r.actualizadoEn || "")).join("|");
+  if (sig !== hMemo.sig) hMemo = { sig, val: huecos(S.rha) };
+  return hMemo.val;
+};
+const hKey = h => [h.a.lat, h.a.lng, h.b.lat, h.b.lng].map(x => (+x).toFixed(4)).join(",");
+const huecoCache = () => { try { return JSON.parse(localStorage.getItem("rha_huecos_v1")) || {}; } catch (e) { return {}; } };
+const huecoTrazo = h => huecoCache()[hKey(h)] || null;
+let trazandoH = false;
+async function trazarHuecos() {
+  if (!WEB || trazandoH) return;
+  trazandoH = true;
+  try {
+    for (const h of huecosActuales().filter(h => !huecoTrazo(h))) {
+      try { const r = await trazarPorCarretera([h.a, h.b]); const c = huecoCache(); c[hKey(h)] = { trazado: r.trazado, km: r.distanciaKm }; localStorage.setItem("rha_huecos_v1", JSON.stringify(c)); renderMap(); }
+      catch (e) { console.error(e); break; }
+      await new Promise(res => setTimeout(res, 1100));
+    }
+  } finally { trazandoH = false; }
+}
+const autoTrazar = async () => { await trazarPendientes(true); await trazarHuecos(); };
 function matches(x) {
   const q = S.q.trim().toLowerCase();
   return !q || x.id.toLowerCase().includes(q) || (x.nombre || "").toLowerCase().includes(q);
@@ -1225,6 +1269,17 @@ function renderMap() {
     }
     if (sel) (r.intermedios || []).forEach((p, i) => L.circleMarker([p.lat, p.lng], { radius: 5, color: "#162033", weight: 2, fillColor: "#fff", fillOpacity: 1, bubblingMouseEvents: false })
       .bindTooltip(`Intermedio ${i + 1}`, { permanent: true, direction: "top", offset: [0, -4] }).addTo(layer));
+  }
+  if (WEB && $("c-huecos").checked && S.filtro === "todos" && !S.q.trim()) {
+    const z = map.getZoom();
+    for (const h of huecosActuales()) {
+      const t = huecoTrazo(h), ll = t ? unflatPts(t.trazado).map(p => [p.lat, p.lng]) : [[h.a.lat, h.a.lng], [h.b.lat, h.b.lng]];
+      const txt = `RHA pendiente por hacer · ~${t ? t.km : h.km} km${t ? "" : " (en línea recta)"}<br>entre ${esc(h.de)} y ${esc(h.hacia)}`;
+      L.polyline(ll, { color: "#fff", weight: 7, opacity: .8, interactive: false }).addTo(layer);
+      const pl = L.polyline(ll, { color: COLOR.vencido, weight: 4, opacity: .95, dashArray: "1 9", lineCap: "round", bubblingMouseEvents: false }).addTo(layer);
+      pl.bindTooltip(txt, { sticky: true });
+      if (z >= 8) L.circleMarker(ll[Math.floor(ll.length / 2)], { radius: 1, opacity: 0, fillOpacity: 0, interactive: false }).bindTooltip("RHA pendiente por hacer", { permanent: true, direction: "top", className: "citylbl" }).addTo(layer);
+    }
   }
   for (const p of poiVisibles()) {
     const sel = S.sel && S.sel.kind === "poi" && S.sel.id === p.id;
@@ -1577,7 +1632,7 @@ async function importarTabla(file) {
         if (conPois) for (const p of pois) await saveDoc("poi", { ...p, id: idP(), tipo: "zona_riesgo", estado: "abierto", fechaRegistro: rha.fechaEmision || HOY, observaciones: "", esPrueba: false, creadoEn: now, actualizadoEn: now });
       }
       mCerrar(); fitted = false; render(true); toast(`Datos actualizados: ${nRutas} rutas${conPois ? ` y ${nPois} puntos` : ""}`);
-      trazarPendientes(true);
+      autoTrazar();
     } catch (e) { console.error(e); toast("No se pudo completar la actualización."); mCerrar(); }
   };
 }
@@ -1651,5 +1706,6 @@ setInterval(() => { const h = hoyLocal(); if (h !== HOY) { HOY = h; render(); } 
 
 initBase();
 render();
-initStore().then(() => trazarPendientes(true));
+initStore().then(autoTrazar);
+map.on("zoomend", renderMap);
 </script>
