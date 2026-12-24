@@ -1,7 +1,7 @@
 const fs=require('fs');
 const src=fs.readFileSync(__dirname+'/app.src.html','utf8');
 const css=fs.readFileSync(__dirname+'/leaflet.css','utf8');
-fs.writeFileSync(__dirname+'/../RHA_Manager.html',src.replace('/*LEAFLET_CSS*/',()=>css).replace('/*BASE_DATA*/',()=>'const BASE = '+fs.readFileSync(__dirname+'/base.json','utf8')+';'));
+fs.writeFileSync(__dirname+'/../RHA_Manager.html',src.replace('/*LEAFLET_CSS*/',()=>css).replace('/*BASE_DATA*/',()=>'const BASE = '+fs.readFileSync(__dirname+'/base.json','utf8')+';').replace('/*SUPABASE_LIB*/',()=>fs.readFileSync(__dirname+'/supabase.js','utf8')));
 // Autoverificación de las reglas de vigencia y coordenadas
 const rules=src.split('/*RULES-START*/')[1].split('/*RULES-END*/')[0];
 const T=new Function('require',rules+`
